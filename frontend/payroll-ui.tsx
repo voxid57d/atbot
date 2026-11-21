@@ -21,6 +21,7 @@ import {
   hours,
   clock,
   ShiftAttendanceDetails,
+  ApproveExtraTime,
   type ShiftAttendance,
   day,
 } from "./ui";
@@ -88,6 +89,7 @@ type Entry = {
       status: string;
     }[];
     sessions?: { id: string; check_in: number; check_out: number | null }[];
+    pendingOvertimeIntervals?: { start: number; end: number }[];
   }[];
 };
 type Data = {
@@ -620,6 +622,14 @@ export function PayrollScreen({
                               <p>{t(a.kind)} · {formatMoney(a.amount)} · {a.reason}</p>
                               <AdjustmentDecision adjustment={a} revision={data.revision} onSaved={reload} />
                             </div>)}
+                          {canAttendance && data.status === "open" && w.kind === "unapproved_overtime" && (
+                            <ApproveExtraTime
+                              employeeId={w.employeeId}
+                              date={w.date}
+                              intervals={entry.days.find((d) => d.date === w.date)?.pendingOvertimeIntervals}
+                              onSaved={reload}
+                            />
+                          )}
                           {canApprove &&
                             ["unapproved_overtime", "unworked_day"].includes(
                               w.kind,

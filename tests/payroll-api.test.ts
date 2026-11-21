@@ -352,6 +352,26 @@ describe("Cashier shared debt bonus on isolated D1", () => {
     expect((await debtorData()).history).toHaveLength(1);
   });
 });
+describe("Disabled employees in payroll", () => {
+  it("stops asking about unworked days after the employee was disabled and cancels those shifts", async () => {
+    const month = past().slice(0, 8), before = month + "10", after = month + "20";
+    for (let weekday = 0; weekday < 7; weekday++)
+      await env.DB.prepare("INSERT INTO weekly_schedules(id,employee_id,weekday,start_minute,end_minute,effective_date,active,created_by,created_at) VALUES(?,?,?,540,1020,'2026-01-01',1,?,1)")
+        .bind(crypto.randomUUID(), eid, weekday, rootId).run();
+    const unworked = (d: any) => d.warnings.filter((w: any) => w.kind === "unworked_day" && w.employeeId === eid).map((w: any) => w.date);
+    expect(unworked(await preview())).toEqual(expect.arrayContaining([before, after]));
+    // Disabled mid-month, after the remaining shifts of the month were already created.
+    await env.DB.batch([
+      env.DB.prepare("UPDATE employees SET deactivation_date=? WHERE id=?").bind(past(), eid),
+      env.DB.prepare("UPDATE users SET active=0 WHERE id=?").bind(employeeUser),
+    ]);
+    const days = unworked(await preview());
+    expect(days).toContain(before);
+    expect(days.filter((d: string) => d >= past())).toEqual([]);
+    expect(await env.DB.prepare("SELECT status FROM scheduled_shifts WHERE employee_id=? AND work_date=?").bind(eid, after).first())
+      .toEqual({ status: "cancelled" });
+  });
+});
 describe("Phase 5 payroll on isolated D1", () => {
   it("waits until today's last regular shift ends before asking for a no-attendance decision", async () => {
     const date = today(), start = dayStart(date);
@@ -843,6 +863,35 @@ describe("Phase 5 payroll on isolated D1", () => {
 });
 
 describe("Monthly salary figures without payments", () => {
+  it("approves recorded extra time in one step using the scanned interval", async () => {
+    await recorded(past(), 19 * 3600);
+    const before = await preview();
+    const pending = before.entries
+      .find((e: any) => e.employeeId === eid)
+      .days.find((d: any) => d.date === past()).pendingOvertimeIntervals;
+    expect(pending).toEqual([
+      { start: dayStart(past()) + 17 * 3600, end: dayStart(past()) + 19 * 3600 },
+    ]);
+    expect(before.warnings.some((w: any) => w.kind === "unapproved_overtime")).toBe(true);
+    const approve = (start: number, end: number) =>
+      req("/attendance/extra-time/approve", "POST", {
+        employeeId: eid,
+        date: past(),
+        start,
+        end,
+        reason: "",
+      });
+    // Times that do not match the scans are refused rather than paid.
+    expect((await approve(pending[0].start, pending[0].end + 600)).status).toBe(409);
+    expect((await approve(pending[0].start, pending[0].end)).status).toBe(201);
+    const after = await preview();
+    const entry = after.entries.find((e: any) => e.employeeId === eid);
+    expect(entry.overtimeSeconds).toBe(7200);
+    expect(entry.days.find((d: any) => d.date === past()).pendingOvertimeIntervals).toEqual([]);
+    expect(after.warnings.some((w: any) => w.kind === "unapproved_overtime")).toBe(false);
+    // A second decision on the same time is refused.
+    expect((await approve(pending[0].start, pending[0].end)).status).toBe(409);
+  });
   it("clears extra-time review after approval when the remaining minute cannot add a paid hour", async () => {
     const fixture = await recorded(past(), 19 * 3600 + 13 * 60, 9 * 3600);
     expect(

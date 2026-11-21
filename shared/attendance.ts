@@ -64,13 +64,21 @@ export const duration = (intervals: Interval[]) =>
 export const lateMinutes = (arrival: number, start: number) =>
   Math.max(0, Math.floor((arrival - start) / 60));
 
+// Whether a visit can count toward a regular window. A visit scanned while no regular
+// shift was ahead is saved without one; if a regular shift covering it is added later
+// (for example a second shift on the same day), it counts like a linked visit.
+// Visits linked to an extra shift stay separate.
+const countsAsRegular = (session: Session, regularIds: Set<string>) =>
+  session.shift_id == null || regularIds.has(session.shift_id);
+const overlaps = (session: Session, shift: Shift) =>
+  session.check_in < shift.end_at &&
+  (session.check_out === null || session.check_out > shift.start_at);
 // A physical visit may span both regular windows. Keep the scan intact while
-// evaluating each window independently; extra/unscheduled visits stay separate.
+// evaluating each window independently.
 export function sessionsForRegularShift<T extends Session>(sessions: T[], shift: Shift, shifts: Shift[]) {
   const regularIds = new Set(shifts.filter((s) => s.kind === "regular" && s.status === "scheduled").map((s) => s.id));
   return sessions.filter((s) => s.shift_id === shift.id ||
-    ((s.shift_id === undefined || (s.shift_id != null && regularIds.has(s.shift_id))) &&
-      s.check_in < shift.end_at && (s.check_out === null || s.check_out > shift.start_at)))
+    (countsAsRegular(s, regularIds) && overlaps(s, shift)))
     .sort((a, b) => a.check_in - b.check_in || (a.id ?? "").localeCompare(b.id ?? ""));
 }
 
@@ -118,7 +126,7 @@ export function calculateAttendance(
     (s) => s.status === "scheduled" && s.kind === "regular",
   )) {
     const associated = ordered.filter(
-      (s) => s.shift_id === undefined || (s.shift_id != null && regularIds.has(s.shift_id) && s.check_in < shift.end_at && (s.check_out === null || s.check_out > shift.start_at)),
+      (s) => s.shift_id === undefined || (countsAsRegular(s, regularIds) && overlaps(s, shift)),
     );
     associated.forEach((session, index) => {
       if (session.check_out === null || session.check_out <= session.check_in)
@@ -158,6 +166,7 @@ export function calculateAttendance(
     regularSeconds: duration(regular),
     overtimeSeconds: duration(overtime),
     pendingOvertimeSeconds: duration(unapprovedExtra),
+    pendingOvertimeIntervals: unapprovedExtra,
     regularIntervals: regular,
     overtimeIntervals: overtime,
     openSessions: ordered.filter((s) => s.check_out === null).length,

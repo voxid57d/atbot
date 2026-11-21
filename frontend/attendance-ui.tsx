@@ -17,7 +17,7 @@ import { localDate, formatMoney } from "../shared/domain";
 import type { Session, Shift } from "../shared/attendance";
 import { checkoutState, type CheckoutTiming } from "../shared/checkout";
 import { dayStart } from "../shared/attendance";
-import { clock, hours, ShiftAttendanceDetails, ErrorNotice, useResource, Form, Field, type Person, type ShiftAttendance, day } from "./ui";
+import { clock, hours, ShiftAttendanceDetails, ErrorNotice, useResource, Form, Field, ApproveExtraTime, type Person, type ShiftAttendance, day } from "./ui";
 export { clock, hours, ShiftAttendanceDetails, ErrorNotice, useResource, Form, Field, PersonSelect, type Person, type ShiftAttendance } from "./ui";
 export type RecordSession = Session & {
   id: string;
@@ -501,6 +501,8 @@ type LivePerson = Person & {
   lateMinutes: number;
   sessions: RecordSession[];
   shifts: Shift[];
+  pendingPaidSeconds?: number;
+  pendingOvertimeIntervals?: { start: number; end: number }[];
 };
 export function AdminAttendance() {
   const [date, setDate] = useState(
@@ -687,6 +689,14 @@ export function AdminAttendance() {
                   <p className="muted">{t("notCheckedIn")}</p>
                 )}
               </div>
+              {!!p.pendingPaidSeconds && (
+                <ApproveExtraTime
+                  employeeId={p.id}
+                  date={date}
+                  intervals={p.pendingOvertimeIntervals}
+                  onSaved={reload}
+                />
+              )}
               <details className="live-person-details">
                 <summary>Attendance details</summary>
                 <dl className="history-metrics">

@@ -78,8 +78,15 @@ export async function getShiftsRange(
       if (
         date < employee.activation_date ||
         (employee.deactivation_date && date >= employee.deactivation_date)
-      )
+      ) {
+        // Shifts created before the employee was disabled must not stay scheduled,
+        // or payroll would ask about every remaining day as unworked.
+        for (const s of existing)
+          if (s.employee_id === employee.id && s.work_date === date &&
+            s.kind === "regular" && s.status === "scheduled")
+            cancel.push(s.id);
         continue;
+      }
       const override = overrides.find(
           (v) => v.employee_id === employee.id && v.work_date === date,
         ),

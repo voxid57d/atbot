@@ -85,12 +85,14 @@ const scheduleEditSchema = z
     reason,
     cancelled: z.boolean().default(false),
     approved: z.boolean().default(false),
+    ...secondHours,
   })
   .strict()
   .refine(
     (v) => v.cancelled || v.endMinute > v.startMinute,
     "Shifts must finish later the same day",
-  );
+  )
+  .refine(validSecondShift, "The second shift must start after the first shift ends and finish later the same day");
 function scheduleRevisionGuard(c: AppContext, revision: number) {
   return c.env.DB.prepare(
     "UPDATE discipline_state SET revision=? WHERE id=1",
@@ -287,11 +289,30 @@ attendanceRoutes.post("/schedules/shifts/:id/edit", async (c) => {
       "INSERT INTO schedule_correction_context(shift_id,correction_id) VALUES(?,?)",
     ).bind(before.id, correctionId),
   ];
+  const addSecond = i.secondStartMinute !== null && i.secondEndMinute !== null;
+  if (addSecond && (before.kind !== "regular" || before.slot !== 1 || i.cancelled))
+    throw new HTTPException(400, {
+      message: "A second shift can only be added to a scheduled first regular shift.",
+    });
   if (before.kind === "regular") {
     const siblings = (await c.env.DB.prepare("SELECT * FROM scheduled_shifts WHERE employee_id=? AND work_date=? AND kind='regular'")
       .bind(before.employee_id, before.work_date).all<Shift>()).results;
     const primary = before.slot === 2 ? siblings.find((s) => s.slot === 1)! : after;
-    const secondary = before.slot === 2 ? after : siblings.find((s) => s.slot === 2);
+    const existingSecond = siblings.find((s) => s.slot === 2);
+    if (addSecond && existingSecond)
+      throw new HTTPException(409, {
+        message: "This day already has a second shift. Edit that shift instead.",
+      });
+    // A second window added here becomes a normal regular shift for this one day.
+    const added = addSecond
+      ? {
+          id: `regular:${before.employee_id}:${before.work_date}:2`,
+          start_at: dayStart(before.work_date) + i.secondStartMinute! * 60,
+          end_at: dayStart(before.work_date) + i.secondEndMinute! * 60,
+          status: "scheduled" as const,
+        }
+      : undefined;
+    const secondary = before.slot === 2 ? after : (existingSecond ?? added);
     if (primary.status === "scheduled" && secondary?.status === "scheduled" && primary.end_at > secondary.start_at)
       throw new HTTPException(400, { message: "The second shift must start after the first shift ends." });
     writes.push(
@@ -326,7 +347,22 @@ attendanceRoutes.post("/schedules/shifts/:id/edit", async (c) => {
     c.env.DB.prepare(
       "DELETE FROM schedule_correction_context WHERE shift_id=?",
     ).bind(before.id),
-    audit(c, "schedule.shift.edit", before.id, before, after, i.reason),
+    ...(addSecond
+      ? [
+          c.env.DB.prepare(
+            "INSERT INTO scheduled_shifts(id,employee_id,work_date,start_at,end_at,kind,status,created_by,created_at,slot) VALUES(?,?,?,?,?,'regular','scheduled',?,?,2)",
+          ).bind(
+            `regular:${before.employee_id}:${before.work_date}:2`,
+            before.employee_id,
+            before.work_date,
+            dayStart(before.work_date) + i.secondStartMinute! * 60,
+            dayStart(before.work_date) + i.secondEndMinute! * 60,
+            c.get("identity").id,
+            now(),
+          ),
+        ]
+      : []),
+    audit(c, "schedule.shift.edit", before.id, before, addSecond ? { ...after, secondStartMinute: i.secondStartMinute, secondEndMinute: i.secondEndMinute } : after, i.reason),
   );
   return mutate(c, writes, { ok: true });
 });
@@ -799,6 +835,97 @@ attendanceRoutes.post("/attendance/overtime", async (c) => {
     201,
   );
 });
+// One-tap approval of time already worked outside the regular schedule. The interval
+// must match what the scans currently leave unapproved, so nobody approves stale figures.
+attendanceRoutes.post("/attendance/extra-time/approve", async (c) => {
+  requirePermission(c, "attendance.manage");
+  const replay = await replayMutation(c);
+  if (replay) return replay;
+  const i = await body(
+    c,
+    z
+      .object({
+        employeeId,
+        date,
+        start: z.number().int().positive(),
+        end: z.number().int().positive(),
+        reason,
+      })
+      .strict(),
+  );
+  await employeeExists(c, i.employeeId);
+  if (
+    await c.env.DB.prepare(
+      "SELECT id FROM payroll_period_locks WHERE ? BETWEEN from_date AND to_date",
+    )
+      .bind(i.date)
+      .first()
+  )
+    throw new HTTPException(409, {
+      message:
+        "Payroll is locked. Ask a payroll approver to reopen the month before approving extra time.",
+    });
+  const shifts = await getShiftsRange(c.env.DB, i.employeeId, i.date, i.date);
+  const [sessions, approvals] = await c.env.DB.batch<
+    Record<string, string | number | null>
+  >([
+    c.env.DB.prepare(
+      "SELECT * FROM effective_attendance WHERE employee_id=? AND work_date=? ORDER BY check_in,id",
+    ).bind(i.employeeId, i.date),
+    c.env.DB.prepare(
+      "SELECT start_at,end_at FROM overtime_approvals WHERE employee_id=? AND work_date=?",
+    ).bind(i.employeeId, i.date),
+  ]);
+  const pending = calculateAttendance(
+    sessions.results as unknown as Session[],
+    shifts,
+    approvals.results.map((o) => ({
+      start: Number(o.start_at),
+      end: Number(o.end_at),
+    })),
+  ).pendingOvertimeIntervals;
+  if (!pending.some((p) => p.start === i.start && p.end === i.end)) {
+    const replay = await replayMutation(c);
+    if (replay) return replay;
+    throw new HTTPException(409, {
+      message: "This extra time changed or was already decided. Refresh and try again.",
+    });
+  }
+  const id = crypto.randomUUID(),
+    clockTime = (seconds: number) =>
+      new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Tashkent",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).format(seconds * 1000);
+  return mutate(
+    c,
+    [
+      c.env.DB.prepare(
+        "INSERT INTO overtime_approvals(id,employee_id,work_date,start_at,end_at,reason,approved_by,created_at) VALUES(?,?,?,?,?,?,?,?)",
+      ).bind(
+        id,
+        i.employeeId,
+        i.date,
+        i.start,
+        i.end,
+        i.reason,
+        c.get("identity").id,
+        now(),
+      ),
+      audit(c, "overtime.approve", id, null, i, i.reason),
+      notify(
+        c.env.DB,
+        `extra-time:${id}`,
+        `Your extra time on ${i.date} (${clockTime(i.start)}–${clockTime(i.end)}) was approved ✅ It now counts toward your salary.`,
+        i.employeeId,
+      ),
+    ],
+    { id },
+    201,
+  );
+});
 export async function historicalRates(
   c: AppContext,
   id: string,
@@ -1033,6 +1160,10 @@ attendanceRoutes.get("/attendance/live", async (c) => {
         sessions,
         activeSession: active ?? null,
         ...calc,
+        pendingPaidSeconds: additionalPaidSeconds(
+          calc.regularSeconds + calc.overtimeSeconds,
+          calc.pendingOvertimeSeconds,
+        ),
         checkout: checkoutTimings.find((s) => s.session.employee_id === p.id) ?? null,
         forgotten: checkoutTimings.some((s) => s.session.employee_id === p.id && s.state === "review"),
         absence: absences.results.find((a) => a.employee_id === p.id) ?? null,

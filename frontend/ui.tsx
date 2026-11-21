@@ -244,3 +244,57 @@ export function PersonSelect({
     </label>
   );
 }
+// One tap pays time that was really worked outside the schedule, using the scanned times.
+export function ApproveExtraTime({
+  employeeId,
+  date,
+  intervals,
+  onSaved,
+}: {
+  employeeId: string;
+  date: string;
+  intervals?: { start: number; end: number }[];
+  onSaved: () => void | Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState(""),
+    keys = useRef(new Map<string, string>());
+  if (!intervals?.length) return null;
+  async function approve(start: number, end: number) {
+    const id = `${employeeId}:${start}:${end}`;
+    if (!keys.current.has(id)) keys.current.set(id, crypto.randomUUID());
+    setBusy(true);
+    setError("");
+    try {
+      await api(
+        "/attendance/extra-time/approve",
+        "POST",
+        { employeeId, date, start, end, reason: "" },
+        keys.current.get(id),
+      );
+      await onSaved();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="extra-time">
+      <strong>Extra time worked — not paid yet</strong>
+      {intervals.map((i) => (
+        <p key={i.start}>
+          {clock(i.start)}–{clock(i.end)} · {hours(i.end - i.start)}
+          <button
+            className="secondary compact"
+            disabled={busy}
+            onClick={() => void approve(i.start, i.end)}
+          >
+            Approve as paid
+          </button>
+        </p>
+      ))}
+      <ErrorNotice error={error} />
+    </div>
+  );
+}

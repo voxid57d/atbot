@@ -35,6 +35,7 @@ import {
   catalogUpdateSchema,
   accessSchema,
   deleteEmployeeSchema,
+  clientReportsSchema,
 } from "../shared/validation";
 import {
   identity,
@@ -341,6 +342,28 @@ app.post("/api/auth/logout", async (c) => {
   });
   return c.json({ ok: true });
 });
+// Devices send the requests that failed while they were offline or stalled. They go to
+// Workers Logs (not the database) together with the network the report came from, so a
+// stall can be matched against the service's own logs for the same time.
+app.post("/api/client-reports", async (c) => {
+  const { reports } = await body(c, clientReportsSchema);
+  const cf = c.req.raw.cf as
+    | { colo?: string; country?: string; asn?: number; asOrganization?: string }
+    | undefined;
+  for (const report of reports)
+    console.warn({
+      message: "Client request failed",
+      userId: c.get("identity").id,
+      ...report,
+      reportedVia: {
+        colo: cf?.colo,
+        country: cf?.country,
+        asn: cf?.asn,
+        network: cf?.asOrganization,
+      },
+    });
+  return c.json({ ok: true, received: reports.length });
+});
 app.get("/api/me", async (c) => {
   const today = localDate();
   const employee = await c.env.DB.prepare(employeesQuery(true))
@@ -463,6 +486,13 @@ app.patch("/api/employees/:id", async (c) => {
         before.user_id,
       ),
     );
+    // Days with recorded attendance stay frozen; re-enabling regenerates the rest.
+    if (!input.active)
+      updates.push(
+        c.env.DB.prepare(
+          "UPDATE scheduled_shifts SET status='cancelled' WHERE employee_id=? AND kind='regular' AND status='scheduled' AND work_date>=? AND NOT EXISTS(SELECT 1 FROM effective_attendance a WHERE a.employee_id=scheduled_shifts.employee_id AND a.work_date=scheduled_shifts.work_date)",
+        ).bind(id, localDate()),
+      );
   }
   if (input.levelId) {
     requirePermission(c, "salary.manage");

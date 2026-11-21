@@ -122,6 +122,35 @@ describe("Attendance calculations", () => {
     expect(v.actualSeconds).toBe(7 * 3600 + 55 * 60 + 15);
     expect(v.regularSeconds).toBe(8 * 3600 + 30 * 60 + 25);
   });
+  it("credits a visit scanned before its regular shift was added", () => {
+    // The evening shift was added after the employee had already checked in, so the
+    // visit was saved without a shift. It now counts like a linked visit.
+    const evening: Shift = { ...shift("19:00", "21:00"), id: "evening", slot: 2 };
+    const v = calculateAttendance(
+      [
+        session("07:23", "12:00:51"),
+        { ...session("19:39", "21:00:33", "b"), shift_id: null },
+      ],
+      [shift("08:00", "12:00"), evening],
+      [],
+      at("22:00"),
+    );
+    expect(v.regularSeconds).toBe(6 * 3600);
+    expect(v.shiftAttendance.find((s) => s.shiftId === "evening")?.lateMinutes).toBe(39);
+  });
+  it("keeps an unlinked visit outside every regular shift unpaid until approved", () => {
+    const v = calc([
+      session("08:00", "17:00"),
+      { ...session("18:00", "18:50", "b"), shift_id: null },
+    ]);
+    expect(v.regularSeconds).toBe(9 * 3600);
+    expect(v.pendingOvertimeSeconds).toBe(50 * 60);
+  });
+  it("keeps a visit linked to an extra shift out of regular time", () => {
+    const extra: Shift = { ...shift("16:00", "19:00"), id: "extra", kind: "extra" };
+    const v = calc([{ ...session("16:00", "19:00"), shift_id: "extra" }], [shift(), extra]);
+    expect(v.regularSeconds).toBe(0);
+  });
   it("never rounds an unscheduled session", () => {
     const v = calc([{ ...session("08:35", "17:00"), shift_id: null }], []);
     expect(v.regularSeconds).toBe(0);

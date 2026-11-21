@@ -610,6 +610,25 @@ describe("Phase 1 API with real local D1", () => {
       ).status,
     ).toBe(400);
   });
+  it("cancels upcoming shifts when an employee is disabled and restores them when re-enabled", async () => {
+    const e = await setupEmployee();
+    const me = (await (await request("/me")).json()) as any;
+    for (let weekday = 0; weekday < 7; weekday++)
+      await env.DB.prepare("INSERT INTO weekly_schedules(id,employee_id,weekday,start_minute,end_minute,effective_date,active,created_by,created_at) VALUES(?,?,?,540,1020,?,1,?,1)")
+        .bind(crypto.randomUUID(), e.id, weekday, today(), me.user.id).run();
+    const later = new Date(Date.parse(today() + "T00:00:00Z") + 5 * 86400000).toISOString().slice(0, 10);
+    const statuses = async () => {
+      expect((await request(`/schedules?employeeId=${e.id}&from=${today()}&to=${later}`)).status).toBe(200);
+      return (await env.DB.prepare("SELECT DISTINCT status FROM scheduled_shifts WHERE employee_id=? AND work_date>=?")
+        .bind(e.id, today()).all()).results.map((r: any) => r.status);
+    };
+    expect(await statuses()).toEqual(["scheduled"]);
+    expect((await request(`/employees/${e.id}`, "PATCH", { active: false, reason: "" })).status).toBe(200);
+    expect((await env.DB.prepare("SELECT DISTINCT status FROM scheduled_shifts WHERE employee_id=? AND work_date>=?")
+      .bind(e.id, today()).all()).results).toEqual([{ status: "cancelled" }]);
+    expect((await request(`/employees/${e.id}`, "PATCH", { active: true, reason: "" })).status).toBe(200);
+    expect(await statuses()).toEqual(["scheduled"]);
+  });
   it("permanently deletes a disabled employee without history and frees the Telegram ID", async () => {
     const e = await setupEmployee();
     const remove = (confirmName: string, cookie = rootCookie) =>
@@ -843,6 +862,33 @@ describe("Phase 1 API with real local D1", () => {
       clock.mockReturnValue(timestamp + 60000);
       expect((await login(777777)).response.status).toBe(403);
     } finally { clock.mockRestore(); }
+  });
+  it("accepts failure reports only from a signed-in device in the expected shape", async () => {
+    const report = {
+      at: new Date().toISOString(),
+      method: "GET",
+      path: "/attendance/review",
+      kind: "timeout",
+      attempt: 1,
+      ms: 15000,
+      online: true,
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const response = await request("/client-reports", "POST", { reports: [report] });
+      expect(response.status).toBe(200);
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ message: "Client request failed", kind: "timeout" }),
+      );
+      expect(
+        (await request("/client-reports", "POST", { reports: [{ ...report, kind: "x" }] })).status,
+      ).toBe(400);
+      expect(
+        (await request("/client-reports", "POST", { reports: [report] }, "")).status,
+      ).toBe(401);
+    } finally {
+      warn.mockRestore();
+    }
   });
   it("invalidates a logged out session", async () => {
     expect((await request("/auth/logout", "POST", {})).status).toBe(200);

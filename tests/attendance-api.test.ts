@@ -206,6 +206,26 @@ describe("Split regular shifts", () => {
     expect((await req(`/schedules/shifts/${secondary.id}/edit`, "POST", { startMinute: 590, endMinute: 1080, revision: d.revision })).status).toBe(400);
     expect((await schedule()).shifts[0].start_at).toBe(primary.start_at);
   });
+  it("adds a second shift for one day from the day editor, even after recorded attendance", async () => {
+    let d = await schedule();
+    const primary = d.shifts.find((s: any) => s.kind === "regular" && s.status === "scheduled");
+    await env.DB.prepare("INSERT INTO attendance_sessions(id,employee_id,work_date,shift_id,check_in,check_out,tablet_id,created_at) VALUES('recorded-single',?,?,?,?,?,?,?)")
+      .bind(employeeId, localDate(), primary.id, primary.start_at, primary.start_at + 3600, tabletId, primary.start_at).run();
+    d = await schedule();
+    const edit = (extra: object, revision = d.revision) => req(`/schedules/shifts/${primary.id}/edit`, "POST",
+      { startMinute: 480, endMinute: 600, revision, ...extra });
+    // Overlapping the first shift is refused.
+    expect((await edit({ secondStartMinute: 540, secondEndMinute: 700 })).status).toBe(400);
+    const saved = await edit({ secondStartMinute: 840, secondEndMinute: 960 });
+    expect(saved.status, await saved.clone().text()).toBe(200);
+    d = await schedule();
+    expect(d.shifts.filter((s: any) => s.kind === "regular" && s.status === "scheduled")
+      .map((s: any) => [s.slot, s.start_at - dayStart(localDate()), s.end_at - dayStart(localDate())]))
+      .toEqual([[1, 8 * 3600, 10 * 3600], [2, 14 * 3600, 16 * 3600]]);
+    // It stays after the schedule is read again, and cannot be added twice.
+    expect((await schedule()).shifts.filter((s: any) => s.slot === 2 && s.status === "scheduled")).toHaveLength(1);
+    expect((await edit({ secondStartMinute: 1000, secondEndMinute: 1100 }, (await schedule()).revision)).status).toBe(409);
+  });
   it("moves both weekly windows atomically and cancels a removed second shift", async () => {
     let d = await split();
     const ids = d.shifts.map((s: any) => s.id);

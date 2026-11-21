@@ -334,6 +334,8 @@ export async function payrollPreview(
       }
       if (
         d.date <= localDate() &&
+        d.date >= person.activation_date &&
+        (!person.deactivation_date || d.date < person.deactivation_date) &&
         ss.some(
           (s) =>
             s.work_date === d.date &&

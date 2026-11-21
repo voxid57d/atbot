@@ -390,7 +390,19 @@ function ScheduleView({
     end: number;
     cancelled: boolean;
     approved: boolean;
+    second: { start: number; end: number } | null;
   } | null>(null);
+  // A day's second regular shift can be added while editing its first one.
+  const canAddSecond =
+    editing?.kind === "shift" &&
+    editing.row.kind === "regular" &&
+    (editing.row.slot ?? 1) === 1 &&
+    !data?.shifts.some(
+      (s) =>
+        s.work_date === editing.row.work_date &&
+        s.kind === "regular" &&
+        s.slot === 2,
+    );
   const locked = (date: string) =>
     !!data?.locks.some((l) => date >= l.from_date && date <= l.to_date);
   const editShift = (row: Shift) => {
@@ -419,10 +431,21 @@ function ScheduleView({
                 overtime_approved: proposed.approved ? 1 : 0,
               }
             : row;
-          const after = calculateAttendance(
-            sessions,
-            shifts.map((s) => (s.id === row.id ? changed : s)),
-          );
+          const after = calculateAttendance(sessions, [
+            ...shifts.map((s) => (s.id === row.id ? changed : s)),
+            ...(proposed?.second && !proposed.cancelled
+              ? [
+                  {
+                    ...row,
+                    id: row.id + ":second",
+                    slot: 2,
+                    status: "scheduled" as const,
+                    start_at: dayStart(row.work_date) + proposed.second.start * 60,
+                    end_at: dayStart(row.work_date) + proposed.second.end * 60,
+                  },
+                ]
+              : []),
+          ]);
           return { before, after };
         })()
       : null;
@@ -550,6 +573,12 @@ function ScheduleView({
               end: minute(values, "end"),
               cancelled: values.has("cancelled"),
               approved: values.has("approved"),
+              second: values.has("secondEnabled")
+                ? {
+                    start: minute(values, "secondStart"),
+                    end: minute(values, "secondEnd"),
+                  }
+                : null,
             });
           }}
         >
@@ -610,6 +639,7 @@ function ScheduleView({
                 : {
                     cancelled: f.has("cancelled"),
                     approved: f.has("approved"),
+                    ...(canAddSecond && !f.has("cancelled") ? secondShift(f) : {}),
                   }),
             })}
             onSaved={async () => {
@@ -660,6 +690,7 @@ function ScheduleView({
               }
             />
             {editing.kind === "weekly" && <SecondShiftFields start={editing.row.second_start_minute} end={editing.row.second_end_minute} />}
+            {canAddSecond && <SecondShiftFields />}
             {editing.kind === "shift" && (
               <>
                 <label className="check-field">

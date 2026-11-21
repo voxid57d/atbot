@@ -73,3 +73,26 @@ export const accessSchema = z
     (v) => v.access === "admin" || v.permissions.length === 0,
     "Employees cannot hold admin permissions",
   );
+// Failed requests a device remembered while it could not reach the service.
+export const clientReportsSchema = z
+  .object({
+    reports: z
+      .array(
+        z
+          .object({
+            at: z.iso.datetime(),
+            method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
+            path: z.string().max(120),
+            kind: z.enum(["timeout", "network", "server"]),
+            status: z.number().int().min(100).max(599).optional(),
+            ray: z.string().max(40).optional(),
+            attempt: z.number().int().min(1).max(10),
+            ms: z.number().int().min(0).max(600000),
+            online: z.boolean().optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(50),
+  })
+  .strict();
