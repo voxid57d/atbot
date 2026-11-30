@@ -260,6 +260,24 @@ notificationRoutes.post("/notifications/preferences", async (c) => {
   );
 });
 
+// One daily admin reminder, only when completed historical workdays need reviews.
+// discipline_workdays aggregates all attendance history, so the cron calls this
+// hourly, and the cheap key lookup skips it once today's reminder is queued.
+export async function prepareDailyReviewReminder(env: Bindings, time = now()) {
+  const key = `daily-review:${localDate(time * 1000)}`;
+  if (
+    await env.DB.prepare("SELECT 1 FROM notification_outbox WHERE event_key=? LIMIT 1")
+      .bind(key)
+      .first()
+  )
+    return;
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO notification_outbox(id,event_key,user_id,text,next_attempt_at,created_at,audience) SELECT lower(hex(randomblob(16))),?,u.id,'Daily work-quality or uniform reviews are pending. Open Review inbox.',?,?,'admin' FROM users u WHERE u.active=1 AND u.access IN ('super_admin','admin') AND EXISTS(SELECT 1 FROM discipline_workdays w LEFT JOIN daily_work_reviews q ON q.employee_id=w.employee_id AND q.work_date=w.work_date LEFT JOIN daily_uniform_confirmations f ON f.employee_id=w.employee_id AND f.work_date=w.work_date WHERE w.work_date<? AND (q.employee_id IS NULL OR q.attendance_snapshot!=w.attendance_snapshot OR f.employee_id IS NULL OR f.status='pending'))",
+  )
+    .bind(key, time, time, localDate(time * 1000))
+    .run();
+}
+
 export async function prepareReminders(env: Bindings, time = now()) {
   const today = localDate(time * 1000);
   await getShiftsRange(env.DB, null, today, localDate((time + 86400) * 1000));
@@ -284,17 +302,20 @@ export async function prepareReminders(env: Bindings, time = now()) {
     ).bind("forgotten-admin:" + session.id, time, time, session.id));
   }
   if (checkoutMessages.length) await env.DB.batch(checkoutMessages);
-  // One daily admin reminder, only when completed historical workdays need reviews.
-  await env.DB.prepare(
-    "INSERT OR IGNORE INTO notification_outbox(id,event_key,user_id,text,next_attempt_at,created_at,audience) SELECT lower(hex(randomblob(16))),?,u.id,'Daily work-quality or uniform reviews are pending. Open Review inbox.',?,?,'admin' FROM users u WHERE u.active=1 AND u.access IN ('super_admin','admin') AND EXISTS(SELECT 1 FROM discipline_workdays w LEFT JOIN daily_work_reviews q ON q.employee_id=w.employee_id AND q.work_date=w.work_date LEFT JOIN daily_uniform_confirmations f ON f.employee_id=w.employee_id AND f.work_date=w.work_date WHERE w.work_date<? AND (q.employee_id IS NULL OR q.attendance_snapshot!=w.attendance_snapshot OR f.employee_id IS NULL OR f.status='pending'))",
-  )
-    .bind(`daily-review:${today}`, time, time, today)
-    .run();
+  // Shifts never cross their own work_date, so only yesterday..tomorrow can be active
+  // or start within 30 minutes. The range lets D1 use shifts_by_date instead of
+  // scanning every shift ever scheduled.
   const shifts = (
     await env.DB.prepare(
-      "SELECT s.*,e.user_id,u.full_name,t.reminders,t.encouragement,EXISTS(SELECT 1 FROM attendance_sessions a WHERE a.employee_id=e.id AND a.work_date=s.work_date AND a.check_out IS NULL AND a.check_in<=?) AS checked_in FROM scheduled_shifts s JOIN employees e ON e.id=s.employee_id JOIN users u ON u.id=e.user_id JOIN telegram_chats t ON t.user_id=u.id WHERE s.status='scheduled' AND s.start_at<=? AND s.end_at>? AND u.active=1 AND e.activation_date<=s.work_date AND (e.deactivation_date IS NULL OR e.deactivation_date>s.work_date) AND t.enabled=1 AND NOT EXISTS(SELECT 1 FROM employee_requests r WHERE r.employee_id=e.id AND r.work_date=s.work_date AND r.kind='absence' AND r.status='approved')",
+      "SELECT s.*,e.user_id,u.full_name,t.reminders,t.encouragement,EXISTS(SELECT 1 FROM attendance_sessions a WHERE a.employee_id=e.id AND a.work_date=s.work_date AND a.check_out IS NULL AND a.check_in<=?) AS checked_in FROM scheduled_shifts s JOIN employees e ON e.id=s.employee_id JOIN users u ON u.id=e.user_id JOIN telegram_chats t ON t.user_id=u.id WHERE s.work_date BETWEEN ? AND ? AND s.status='scheduled' AND s.start_at<=? AND s.end_at>? AND u.active=1 AND e.activation_date<=s.work_date AND (e.deactivation_date IS NULL OR e.deactivation_date>s.work_date) AND t.enabled=1 AND NOT EXISTS(SELECT 1 FROM employee_requests r WHERE r.employee_id=e.id AND r.work_date=s.work_date AND r.kind='absence' AND r.status='approved')",
     )
-      .bind(time, time + 1800, time)
+      .bind(
+        time,
+        localDate((time - 86400) * 1000),
+        localDate((time + 86400) * 1000),
+        time + 1800,
+        time,
+      )
       .all<{
         id: string;
         start_at: number;
@@ -478,7 +499,10 @@ export async function scheduledNotifications(env: Bindings) {
   await automaticCheckout(env.DB);
   // Hourly housekeeping: retries reuse an idempotency key within seconds, and Telegram
   // stops redelivering an update long before 30 days, so older rows only add storage.
-  if (now() % 3600 < 60)
+  // These deletes scan the whole outbox; running them every minute exhausted the
+  // free D1 read quota while deleting almost nothing.
+  const hourly = now() % 3600 < 60;
+  if (hourly)
     await env.DB.batch([
       env.DB.prepare("DELETE FROM idempotency_keys WHERE created_at<?").bind(
         now() - 7 * 86400,
@@ -486,13 +510,12 @@ export async function scheduledNotifications(env: Bindings) {
       env.DB.prepare(
         "DELETE FROM notification_outbox WHERE created_at<? AND status IN ('sent','failed','uncertain') AND event_key LIKE 'webhook:%'",
       ).bind(now() - 30 * 86400),
+      env.DB.prepare(
+        "DELETE FROM notification_outbox WHERE created_at<? AND status IN ('sent','failed','uncertain') AND event_key NOT LIKE 'forgotten%' AND event_key NOT LIKE 'webhook:%'",
+      ).bind(now() - 30 * 86400),
     ]);
   if (env.NOTIFICATIONS_ENABLED !== "true") return;
-  await env.DB.prepare(
-    "DELETE FROM notification_outbox WHERE created_at<? AND status IN ('sent','failed','uncertain') AND event_key NOT LIKE 'forgotten%' AND event_key NOT LIKE 'webhook:%'",
-  )
-    .bind(now() - 30 * 86400)
-    .run();
+  if (hourly) await prepareDailyReviewReminder(env);
   await prepareReminders(env);
   await deliverNotifications(env);
 }

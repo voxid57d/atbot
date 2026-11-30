@@ -6,7 +6,7 @@ import type { Bindings } from "../backend/types";
 import { signedLogin, testBotToken } from "./helpers";
 import { localDate } from "../shared/domain";
 import { dayStart } from "../shared/attendance";
-import { prepareReminders } from "../backend/notifications";
+import { prepareDailyReviewReminder } from "../backend/notifications";
 let mf: Miniflare,
   env: Bindings,
   root: string,
@@ -706,8 +706,8 @@ describe("Phase 4 on isolated D1", () => {
   });
   it("queues only one daily admin reminder for outstanding historical reviews", async () => {
     await worked(yesterday(), 0);
-    await prepareReminders(env);
-    await prepareReminders(env);
+    await prepareDailyReviewReminder(env);
+    await prepareDailyReviewReminder(env);
     expect(
       (await env.DB.prepare(
         "SELECT count(*) n FROM notification_outbox WHERE event_key LIKE 'daily-review:%'",

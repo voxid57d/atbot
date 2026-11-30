@@ -9,6 +9,7 @@ import {
   deliverNotifications,
   notify,
   notifyAdminCheckIn,
+  prepareDailyReviewReminder,
   prepareReminders,
 } from "../backend/notifications";
 import { signedLogin, testBotToken } from "./helpers";
@@ -1581,7 +1582,9 @@ describe("Phase 3 requests on isolated D1", () => {
   it("deduplicates forgotten checkout reminders and bounds history queries", async () => {
     await baseSession(true);
     await prepareReminders(env);
+    await prepareDailyReviewReminder(env);
     await prepareReminders(env);
+    await prepareDailyReviewReminder(env);
     // Two forgotten-checkout alerts plus the Phase 4 daily-review reminder.
     expect(await count("notification_outbox")).toBe(3);
     expect(
