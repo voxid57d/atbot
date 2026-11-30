@@ -329,7 +329,9 @@ describe("Cashier shared debt bonus on isolated D1", () => {
     expect(daily.history).toHaveLength(1);
     expect(daily.history[0].d1).toBe(30);
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM debtor_entries").first<any>()).toMatchObject({ n: 2 });
-    expect((await preview(past())).entries.every((e: any) => e.cashierBonus === null)).toBe(true);
+    // Periods ending before DEBTORS_START (2026-10-15) have no cashier bonus. Use a fixed
+    // pre-launch month: past() moved into October on 2026-11-01, which is covered.
+    expect((await preview("2026-09-15")).entries.every((e: any) => e.cashierBonus === null)).toBe(true);
   });
   it("preserves approved snapshots and rejects debt writes into locked payroll", async () => {
     await makeCashier();
